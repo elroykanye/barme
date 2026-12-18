@@ -30,6 +30,7 @@ pub use reverse_store::ReverseStore;
 pub use webhook_store::WebhookStore;
 
 use barme_core::Hash;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,11 @@ pub enum StoreError {
     Integrity { addr: String },
     #[error("invalid bucket name: {0:?}")]
     BadBucket(String),
+    /// Another normal barme writer already owns this data directory. Opening a
+    /// second writer would let cross-process pointer updates overwrite one
+    /// another while both callers receive success.
+    #[error("data directory is already in use: {0}")]
+    DataDirectoryInUse(String),
     /// Encrypting or decrypting a secret at rest failed: a wrong or missing
     /// master key, a tampered ciphertext, or malformed encoding. The message is
     /// deliberately vague — a decrypt failure shouldn't say why.
@@ -77,6 +83,11 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Name of the format stamp at the data root. A plain top-level file, beside the
 /// shard subdirs; no walker parses it.
 const FORMAT_FILE: &str = "format.json";
+
+/// Held exclusively for the lifetime of an open [`Store`]. The lock is
+/// advisory at the OS level, but every normal barme writer acquires it before
+/// touching the format stamp, recovery state, or substores.
+const LOCK_FILE: &str = ".barme.lock";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FormatStamp {
@@ -123,6 +134,9 @@ fn open_format(root: &Path) -> Result<u32> {
 
 /// The whole store, rooted at one directory.
 pub struct Store {
+    /// Keeping the file open retains exclusive volume ownership for the
+    /// lifetime of this store.
+    _volume_lock: File,
     pub chunks: ChunkStore,
     pub manifests: ManifestStore,
     pub pointers: PointerStore,
@@ -154,6 +168,21 @@ impl Store {
 
     fn open_inner(root: impl AsRef<Path>, master_key: Option<[u8; 32]>) -> Result<Self> {
         let root = root.as_ref();
+        std::fs::create_dir_all(root)?;
+        let volume_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(LOCK_FILE))?;
+        if let Err(e) = volume_lock.try_lock() {
+            return match e {
+                std::fs::TryLockError::WouldBlock => Err(StoreError::DataDirectoryInUse(
+                    root.to_string_lossy().into_owned(),
+                )),
+                std::fs::TryLockError::Error(e) => Err(e.into()),
+            };
+        }
         // Check/establish the on-disk format first, so a directory from a newer
         // barme is refused before anything reads or writes it.
         let format_version = open_format(root)?;
@@ -165,6 +194,7 @@ impl Store {
             None => KeyStore::open(root.join("keys"))?,
         };
         Ok(Store {
+            _volume_lock: volume_lock,
             chunks: ChunkStore::open(root.join("chunks"))?,
             manifests: ManifestStore::open(root.join("manifests"))?,
             pointers: PointerStore::open(root.join("pointers"))?,
@@ -288,12 +318,14 @@ mod tests {
         // Even before recovery, the walkers must not choke on it or count it.
         assert_eq!(store.chunks.count().unwrap(), 1);
         assert_eq!(store.chunks.all().unwrap(), vec![h]);
+        drop(store);
 
         // Reopening reaps the stray and reports it.
         let reopened = Store::open(root).unwrap();
         assert_eq!(reopened.recovered_temp, 1);
         assert!(!stray.exists());
         assert_eq!(reopened.chunks.get(&h).unwrap().unwrap(), b"survivor bytes");
+        drop(reopened);
 
         // A clean reopen finds nothing to recover.
         let clean = Store::open(root).unwrap();
