@@ -18,6 +18,7 @@ use barme_core::{
     Annotation, Chunking, Fidelity, Hash, Manifest, Original, Quality, Route, Storage, Webhook,
     MANIFEST_VERSION,
 };
+pub use barme_store::VolumeGuard;
 use barme_store::{Store, StoreError};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -218,19 +219,15 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Acquire exclusive data-directory ownership before any caller-managed
+    /// startup work touches that directory. Consume the returned guard with
+    /// [`open_encrypted_with_guard`](Self::open_encrypted_with_guard).
+    pub fn acquire_volume(root: impl AsRef<Path>) -> Result<VolumeGuard> {
+        Ok(VolumeGuard::acquire(root)?)
+    }
+
     pub fn open(root: impl AsRef<Path>, policy: Policy) -> Result<Self> {
-        Ok(Engine {
-            store: Store::open(root)?,
-            policy,
-            write_hook: None,
-            key_locks: (0..KEY_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
-            multipart: Mutex::new(HashMap::new()),
-            mp_counter: AtomicU64::new(0),
-            gc_sweeps: AtomicU64::new(0),
-            gc_condemned_total: AtomicU64::new(0),
-            gc_erased_total: AtomicU64::new(0),
-            gc_last_live: AtomicU64::new(0),
-        })
+        Ok(Self::from_store(Store::open(root)?, policy))
     }
 
     /// Open with a 32-byte master key so access-key secrets are encrypted at
@@ -241,8 +238,28 @@ impl Engine {
         policy: Policy,
         master_key: &[u8; 32],
     ) -> Result<Self> {
-        Ok(Engine {
-            store: Store::open_encrypted(root, master_key)?,
+        Ok(Self::from_store(
+            Store::open_encrypted(root, master_key)?,
+            policy,
+        ))
+    }
+
+    /// Open an encrypted store using data-directory ownership acquired before
+    /// caller-managed startup initialization. No unlock/relock occurs.
+    pub fn open_encrypted_with_guard(
+        volume_guard: VolumeGuard,
+        policy: Policy,
+        master_key: &[u8; 32],
+    ) -> Result<Self> {
+        Ok(Self::from_store(
+            Store::open_encrypted_with_guard(volume_guard, master_key)?,
+            policy,
+        ))
+    }
+
+    fn from_store(store: Store, policy: Policy) -> Self {
+        Engine {
+            store,
             policy,
             write_hook: None,
             key_locks: (0..KEY_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
@@ -252,7 +269,7 @@ impl Engine {
             gc_condemned_total: AtomicU64::new(0),
             gc_erased_total: AtomicU64::new(0),
             gc_last_live: AtomicU64::new(0),
-        })
+        }
     }
 
     /// Lock the commit shard for a key. Held across the pointer read-modify-write

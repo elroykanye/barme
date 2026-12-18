@@ -32,3 +32,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 axum = { workspace = true, optional = true }
 rust-embed = { version = "8", optional = true }
 mime_guess = { version = "2", optional = true }
+
+[dev-dependencies]
+barme-core.workspace = true
+tempfile = "3"

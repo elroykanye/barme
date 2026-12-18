@@ -89,6 +89,37 @@ const FORMAT_FILE: &str = "format.json";
 /// touching the format stamp, recovery state, or substores.
 const LOCK_FILE: &str = ".barme.lock";
 
+/// Exclusive ownership of one data directory. Callers with startup work that
+/// touches the directory before opening the store (such as master-key
+/// initialization) acquire this first, then consume the same guard into
+/// [`Store`]. Dropping it releases ownership.
+pub struct VolumeGuard {
+    root: PathBuf,
+    _lock: File,
+}
+
+impl VolumeGuard {
+    pub fn acquire(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        std::fs::create_dir_all(&root)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(LOCK_FILE))?;
+        if let Err(e) = lock.try_lock() {
+            return match e {
+                std::fs::TryLockError::WouldBlock => Err(StoreError::DataDirectoryInUse(
+                    root.to_string_lossy().into_owned(),
+                )),
+                std::fs::TryLockError::Error(e) => Err(e.into()),
+            };
+        }
+        Ok(Self { root, _lock: lock })
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FormatStamp {
     format_version: u32,
@@ -134,9 +165,6 @@ fn open_format(root: &Path) -> Result<u32> {
 
 /// The whole store, rooted at one directory.
 pub struct Store {
-    /// Keeping the file open retains exclusive volume ownership for the
-    /// lifetime of this store.
-    _volume_lock: File,
     pub chunks: ChunkStore,
     pub manifests: ManifestStore,
     pub pointers: PointerStore,
@@ -151,38 +179,39 @@ pub struct Store {
     /// clean start; non-zero means the last run was killed mid-write. The
     /// daemon logs it.
     pub recovered_temp: usize,
+    /// Declared last so it releases ownership only after every substore drops.
+    _volume_guard: VolumeGuard,
 }
 
 impl Store {
     /// Open with secrets stored as plaintext (no master key). Used by tests and
     /// unconfigured setups.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(root, None)
+        Self::open_with_guard(VolumeGuard::acquire(root)?)
+    }
+
+    /// Open under ownership acquired by startup code before it touched the data
+    /// directory. The same guard is retained for the store lifetime.
+    pub fn open_with_guard(volume_guard: VolumeGuard) -> Result<Self> {
+        Self::open_inner(volume_guard, None)
     }
 
     /// Open with a 32-byte master key: secret keys are encrypted at rest, and any
     /// legacy plaintext key records are migrated to encrypted form on open.
     pub fn open_encrypted(root: impl AsRef<Path>, master_key: &[u8; 32]) -> Result<Self> {
-        Self::open_inner(root, Some(*master_key))
+        Self::open_encrypted_with_guard(VolumeGuard::acquire(root)?, master_key)
     }
 
-    fn open_inner(root: impl AsRef<Path>, master_key: Option<[u8; 32]>) -> Result<Self> {
-        let root = root.as_ref();
-        std::fs::create_dir_all(root)?;
-        let volume_lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(LOCK_FILE))?;
-        if let Err(e) = volume_lock.try_lock() {
-            return match e {
-                std::fs::TryLockError::WouldBlock => Err(StoreError::DataDirectoryInUse(
-                    root.to_string_lossy().into_owned(),
-                )),
-                std::fs::TryLockError::Error(e) => Err(e.into()),
-            };
-        }
+    /// Encrypted open using ownership already acquired by the caller.
+    pub fn open_encrypted_with_guard(
+        volume_guard: VolumeGuard,
+        master_key: &[u8; 32],
+    ) -> Result<Self> {
+        Self::open_inner(volume_guard, Some(*master_key))
+    }
+
+    fn open_inner(volume_guard: VolumeGuard, master_key: Option<[u8; 32]>) -> Result<Self> {
+        let root = &volume_guard.root;
         // Check/establish the on-disk format first, so a directory from a newer
         // barme is refused before anything reads or writes it.
         let format_version = open_format(root)?;
@@ -194,7 +223,6 @@ impl Store {
             None => KeyStore::open(root.join("keys"))?,
         };
         Ok(Store {
-            _volume_lock: volume_lock,
             chunks: ChunkStore::open(root.join("chunks"))?,
             manifests: ManifestStore::open(root.join("manifests"))?,
             pointers: PointerStore::open(root.join("pointers"))?,
@@ -205,6 +233,7 @@ impl Store {
             webhooks: WebhookStore::open(root.join("webhooks"))?,
             format_version,
             recovered_temp,
+            _volume_guard: volume_guard,
         })
     }
 }
