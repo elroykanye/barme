@@ -86,7 +86,8 @@ impl IntoResponse for S3Error {
 #[derive(Clone)]
 pub struct S3State {
     pub engine: Arc<Engine>,
-    /// Largest accepted upload body, in bytes. Enforced by the router.
+    /// Largest accepted upload body and completed multipart object, in original
+    /// bytes. Enforced by the router and multipart completion path.
     pub max_upload_bytes: usize,
 }
 
@@ -274,9 +275,10 @@ async fn post_object(
             .map_err(|e| S3Error::BadRequest(format!("reading complete body: {e}")))?;
         let order = parse_complete_parts(&bytes);
         let engine = st.engine.clone();
+        let max = st.max_upload_bytes as u64;
         let uid = upload_id.clone();
         let object_id = tokio::task::spawn_blocking(move || {
-            engine.complete_multipart(&uid, &order)
+            engine.complete_multipart_with_limit(&uid, &order, max)
         })
         .await
         .map_err(|e| S3Error::Internal(e.to_string()))??;

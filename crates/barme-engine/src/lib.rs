@@ -520,6 +520,18 @@ impl Engine {
     /// `order` is the client's part list; empty means every staged part,
     /// ascending. Returns the object id, which is also the completed ETag.
     pub fn complete_multipart(&self, upload_id: &str, order: &[u32]) -> Result<Hash> {
+        self.complete_multipart_with_limit(upload_id, order, u64::MAX)
+    }
+
+    /// Finish a multipart upload while enforcing a limit on the completed
+    /// object's original-byte size. The selected parts are accounted before
+    /// any chunk is decoded or the object pointer is committed.
+    pub fn complete_multipart_with_limit(
+        &self,
+        upload_id: &str,
+        order: &[u32],
+        max_bytes: u64,
+    ) -> Result<Hash> {
         // Take the upload out up front so a second concurrent complete can't
         // double-commit. On any error we don't reinsert; the client retries fresh.
         let mut staged = self
@@ -544,6 +556,20 @@ impl Engine {
         } else {
             order.to_vec()
         };
+
+        // A per-part limit is not an object limit: several individually valid
+        // parts may exceed the configured maximum when combined. Validate the
+        // exact selected order before decoding chunks or committing a manifest.
+        let mut completed_size = 0u64;
+        for pn in &order {
+            let part = staged.parts.get(pn).ok_or(EngineError::InvalidPart(*pn))?;
+            completed_size = completed_size
+                .checked_add(part.orig_size)
+                .ok_or(EngineError::TooLarge { limit: max_bytes })?;
+            if completed_size > max_bytes {
+                return Err(EngineError::TooLarge { limit: max_bytes });
+            }
+        }
 
         let decoder = barme_codec::decoder_for(&staged.codec_name)?;
         let mut all_chunks: Vec<Hash> = Vec::new();

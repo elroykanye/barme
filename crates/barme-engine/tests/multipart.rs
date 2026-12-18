@@ -124,6 +124,30 @@ fn happy_path_completes_unpins_and_reassembles() {
 }
 
 #[test]
+fn complete_at_aggregate_limit_reassembles_selected_parts() {
+    let (_d, e) = engine();
+    let up = e
+        .create_multipart("v", "bounded.bin", "application/octet-stream")
+        .unwrap();
+    let first = bytes(120_000, b'a');
+    let second = bytes(80_000, b'b');
+    e.upload_part(&up, 1, &first[..], MAX).unwrap();
+    e.upload_part(&up, 2, &second[..], MAX).unwrap();
+
+    let id = e.complete_multipart_with_limit(&up, &[1, 2], 200_000).unwrap();
+    assert_eq!(
+        e.pinned_chunk_count(),
+        0,
+        "a completed upload left pins behind"
+    );
+
+    let got = e.read_object(&id).unwrap();
+    let mut want = first;
+    want.extend_from_slice(&second);
+    assert_eq!(got, want);
+}
+
+#[test]
 fn abort_after_a_part_unpins() {
     let (_d, e) = engine();
     let up = e.create_multipart("v", "clip.bin", "text/plain").unwrap();
