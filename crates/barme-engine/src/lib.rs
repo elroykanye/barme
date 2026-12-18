@@ -61,6 +61,14 @@ pub enum EngineError {
     /// Reassembled bytes don't match the digest the manifest recorded.
     #[error("integrity: object {0} did not reassemble to its recorded digest")]
     Integrity(Hash),
+    /// Restore is rollback within one key's version history, not adoption of an
+    /// arbitrary manifest from elsewhere in the store.
+    #[error("restore version {object_id} is not in the history of {bucket}/{key}")]
+    InvalidRestoreVersion {
+        bucket: String,
+        key: String,
+        object_id: Hash,
+    },
     /// A write or delete was refused because the object is locked until a time
     /// still in the future.
     #[error("locked: {0}/{1} is locked until {2}")]
@@ -97,6 +105,7 @@ impl EngineError {
             self,
             EngineError::InvalidKey(_)
                 | EngineError::InvalidPart(_)
+                | EngineError::InvalidRestoreVersion { .. }
                 | EngineError::Store(StoreError::BadBucket(_))
         )
     }
@@ -1124,14 +1133,21 @@ impl Engine {
 
     // ---- versions, diff, verify ----
 
-    /// Roll a key's pointer forward to an existing manifest (an older version,
-    /// usually). The manifest must already be in the store. Honors the lock.
+    /// Roll a key's pointer forward to one of that same key's prior versions.
+    /// Honors the object lock and rejects manifests from other keys or pots.
     pub fn restore_version(&self, bucket: &str, key: &str, object_id: &Hash) -> Result<()> {
         self.ensure_unlocked(bucket, key)?;
+        let _commit = self.key_lock(bucket, key);
+        if !self.store.pointers.history(bucket, key)?.contains(object_id) {
+            return Err(EngineError::InvalidRestoreVersion {
+                bucket: bucket.into(),
+                key: key.into(),
+                object_id: *object_id,
+            });
+        }
         if self.store.manifests.get(object_id)?.is_none() {
             return Err(EngineError::DanglingPointer(*object_id));
         }
-        let _commit = self.key_lock(bucket, key);
         self.store.pointers.set(bucket, key, object_id)?;
         self.store.reverse.add(object_id, bucket, key)?;
         Ok(())
