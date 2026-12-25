@@ -94,6 +94,12 @@ pub enum EngineError {
     /// CompleteMultipartUpload named a part number that was never uploaded.
     #[error("invalid part: {0} was not uploaded")]
     InvalidPart(u32),
+    /// CompleteMultipartUpload parts must be named once in increasing order.
+    #[error("invalid part order")]
+    InvalidPartOrder,
+    /// CompleteMultipartUpload supplied an ETag that does not match the part.
+    #[error("invalid ETag for part {0}")]
+    InvalidPartEtag(u32),
 }
 
 impl EngineError {
@@ -106,6 +112,8 @@ impl EngineError {
             self,
             EngineError::InvalidKey(_)
                 | EngineError::InvalidPart(_)
+                | EngineError::InvalidPartOrder
+                | EngineError::InvalidPartEtag(_)
                 | EngineError::InvalidRestoreVersion { .. }
                 | EngineError::Store(StoreError::BadBucket(_))
         )
@@ -532,14 +540,60 @@ impl Engine {
         order: &[u32],
         max_bytes: u64,
     ) -> Result<Hash> {
-        // Take the upload out up front so a second concurrent complete can't
-        // double-commit. On any error we don't reinsert; the client retries fresh.
-        let mut staged = self
-            .multipart
-            .lock()
-            .unwrap()
+        self.complete_multipart_inner(upload_id, order, max_bytes, None)
+    }
+
+    /// Complete an S3 multipart request after atomically checking its ordered
+    /// part numbers and ETags. Validation happens while the upload is still in
+    /// the in-flight map, so bad client input does not consume staged parts.
+    pub fn complete_multipart_checked(
+        &self,
+        upload_id: &str,
+        parts: &[CompletePart],
+        max_bytes: u64,
+    ) -> Result<Hash> {
+        let order: Vec<u32> = parts.iter().map(|part| part.part_number).collect();
+        self.complete_multipart_inner(upload_id, &order, max_bytes, Some(parts))
+    }
+
+    fn complete_multipart_inner(
+        &self,
+        upload_id: &str,
+        order: &[u32],
+        max_bytes: u64,
+        checked_parts: Option<&[CompletePart]>,
+    ) -> Result<Hash> {
+        // S3 request validation happens before removal so a corrected request
+        // can retry. Once validated, take the upload out while holding the same
+        // lock so a second concurrent complete cannot double-commit. Errors in
+        // decode or commit retain the established consume-on-attempt behavior.
+        let mut uploads = self.multipart.lock().unwrap();
+        if let Some(parts) = checked_parts {
+            let staged = uploads
+                .get(upload_id)
+                .ok_or_else(|| EngineError::NoSuchUpload(upload_id.to_string()))?;
+            if parts.is_empty() {
+                return Err(EngineError::InvalidPartOrder);
+            }
+            let mut previous = 0u32;
+            for requested in parts {
+                if requested.part_number <= previous {
+                    return Err(EngineError::InvalidPartOrder);
+                }
+                let staged_part = staged
+                    .parts
+                    .get(&requested.part_number)
+                    .ok_or(EngineError::InvalidPart(requested.part_number))?;
+                if requested.etag != staged_part.etag {
+                    return Err(EngineError::InvalidPartEtag(requested.part_number));
+                }
+                previous = requested.part_number;
+            }
+        }
+        let mut staged = uploads
             .remove(upload_id)
             .ok_or_else(|| EngineError::NoSuchUpload(upload_id.to_string()))?;
+        drop(uploads);
 
         // Release the in-flight pins on every exit from here on. On success the
         // chunks are reachable through the new pointer; on any failure below
@@ -1479,6 +1533,13 @@ struct EffectivePolicy {
 pub struct PartMeta {
     pub etag: String,
     pub size: u64,
+}
+
+/// One client-selected part in an S3 CompleteMultipartUpload request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletePart {
+    pub part_number: u32,
+    pub etag: String,
 }
 
 /// One object in a listing. Everything a mirroring tool needs to decide whether

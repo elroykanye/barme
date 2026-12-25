@@ -5,7 +5,7 @@
 //! bound. `pinned_chunk_count()` is the leak gauge: zero once nothing is in
 //! flight.
 
-use barme_engine::{Engine, EngineError, Policy};
+use barme_engine::{CompletePart, Engine, EngineError, Policy};
 use std::io::{self, Read};
 
 const MAX: u64 = 512 * 1024 * 1024;
@@ -145,6 +145,34 @@ fn complete_at_aggregate_limit_reassembles_selected_parts() {
     let mut want = first;
     want.extend_from_slice(&second);
     assert_eq!(got, want);
+}
+
+#[test]
+fn checked_completion_accepts_ordered_parts_and_matching_etags() {
+    let (_d, e) = engine();
+    let up = e
+        .create_multipart("v", "checked.bin", "application/octet-stream")
+        .unwrap();
+    let first = bytes(90_000, b'a');
+    let second = bytes(70_000, b'b');
+    let first_meta = e.upload_part(&up, 1, &first[..], MAX).unwrap();
+    let second_meta = e.upload_part(&up, 2, &second[..], MAX).unwrap();
+    let parts = [
+        CompletePart {
+            part_number: 1,
+            etag: first_meta.etag,
+        },
+        CompletePart {
+            part_number: 2,
+            etag: second_meta.etag,
+        },
+    ];
+
+    let id = e.complete_multipart_checked(&up, &parts, MAX).unwrap();
+    let mut want = first;
+    want.extend_from_slice(&second);
+    assert_eq!(e.read_object(&id).unwrap(), want);
+    assert_eq!(e.pinned_chunk_count(), 0);
 }
 
 #[test]
