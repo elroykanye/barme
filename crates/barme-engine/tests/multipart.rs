@@ -5,7 +5,7 @@
 //! bound. `pinned_chunk_count()` is the leak gauge: zero once nothing is in
 //! flight.
 
-use barme_engine::{Engine, EngineError, Policy};
+use barme_engine::{CompletePart, Engine, EngineError, Policy};
 use std::io::{self, Read};
 
 const MAX: u64 = 512 * 1024 * 1024;
@@ -121,6 +121,90 @@ fn happy_path_completes_unpins_and_reassembles() {
     let mut want = bytes(200_000, b'a');
     want.extend_from_slice(&bytes(90_000, b'b'));
     assert_eq!(got, want);
+}
+
+#[test]
+fn complete_at_aggregate_limit_reassembles_selected_parts() {
+    let (_d, e) = engine();
+    let up = e
+        .create_multipart("v", "bounded.bin", "application/octet-stream")
+        .unwrap();
+    let first = bytes(120_000, b'a');
+    let second = bytes(80_000, b'b');
+    e.upload_part(&up, 1, &first[..], MAX).unwrap();
+    e.upload_part(&up, 2, &second[..], MAX).unwrap();
+
+    let id = e.complete_multipart_with_limit(&up, &[1, 2], 200_000).unwrap();
+    assert_eq!(
+        e.pinned_chunk_count(),
+        0,
+        "a completed upload left pins behind"
+    );
+
+    let got = e.read_object(&id).unwrap();
+    let mut want = first;
+    want.extend_from_slice(&second);
+    assert_eq!(got, want);
+}
+
+#[test]
+fn complete_over_aggregate_limit_rejects_without_committing() {
+    let (_d, e) = engine();
+    let up = e
+        .create_multipart("v", "too-large.bin", "application/octet-stream")
+        .unwrap();
+    let first = bytes(120_000, b'a');
+    let second = bytes(80_000, b'b');
+    e.upload_part(&up, 1, &first[..], MAX).unwrap();
+    e.upload_part(&up, 2, &second[..], MAX).unwrap();
+
+    let result = e.complete_multipart_with_limit(&up, &[1, 2], 199_999);
+    assert!(matches!(
+        result,
+        Err(EngineError::TooLarge { limit: 199_999 })
+    ));
+    assert_eq!(
+        e.get("v", "too-large.bin").unwrap(),
+        None,
+        "aggregate-limit rejection committed an object pointer"
+    );
+    assert!(
+        e.history("v", "too-large.bin").unwrap().is_empty(),
+        "aggregate-limit rejection changed object history"
+    );
+    assert_eq!(
+        e.pinned_chunk_count(),
+        0,
+        "aggregate-limit rejection left staged chunks pinned"
+    );
+}
+
+#[test]
+fn checked_completion_accepts_ordered_parts_and_matching_etags() {
+    let (_d, e) = engine();
+    let up = e
+        .create_multipart("v", "checked.bin", "application/octet-stream")
+        .unwrap();
+    let first = bytes(90_000, b'a');
+    let second = bytes(70_000, b'b');
+    let first_meta = e.upload_part(&up, 1, &first[..], MAX).unwrap();
+    let second_meta = e.upload_part(&up, 2, &second[..], MAX).unwrap();
+    let parts = [
+        CompletePart {
+            part_number: 1,
+            etag: first_meta.etag,
+        },
+        CompletePart {
+            part_number: 2,
+            etag: second_meta.etag,
+        },
+    ];
+
+    let id = e.complete_multipart_checked(&up, &parts, MAX).unwrap();
+    let mut want = first;
+    want.extend_from_slice(&second);
+    assert_eq!(e.read_object(&id).unwrap(), want);
+    assert_eq!(e.pinned_chunk_count(), 0);
 }
 
 #[test]

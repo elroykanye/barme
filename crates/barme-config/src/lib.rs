@@ -22,8 +22,10 @@ pub struct Config {
     pub default_policy: PolicyConfig,
     /// Largest upload accepted on the S3 and native doors, in bytes. Uploads are
     /// buffered in memory, so this caps per-request memory and stops a large
-    /// upload from OOM-killing the process. Rejected with `413 Payload Too
-    /// Large`. Size it below the memory available to the server.
+    /// upload from OOM-killing the process. On the S3 door it also caps the
+    /// aggregate original-byte size of a completed multipart object. Rejected
+    /// with `413 Payload Too Large`. Size it below the memory available to the
+    /// server.
     pub max_upload_bytes: usize,
     /// Bootstrap owner credential. Multi-key management lives on top of this.
     pub credentials: Option<Credential>,

@@ -1502,4 +1502,92 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         assert!(st.engine.is_public("b").unwrap());
     }
+
+    #[tokio::test]
+    async fn scoped_restore_only_accepts_versions_of_the_requested_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState {
+            engine: Arc::new(Engine::open(dir.path(), Policy::default()).unwrap()),
+            semantic: None,
+            cdn_base: "http://localhost:7375".into(),
+            max_upload_bytes: 512 * 1024 * 1024,
+            cors_origins: vec!["*".into()],
+            started: Instant::now(),
+        };
+        st.engine
+            .create_key(&KeyRecord {
+                access_key: "allowed-writer".into(),
+                secret_key: "secret".into(),
+                read_only: false,
+                pots: vec!["allowed".into()],
+                created_at: String::new(),
+            })
+            .unwrap();
+        let basic = format!("Basic {}", STANDARD.encode("allowed-writer:secret"));
+
+        let secret_id = st
+            .engine
+            .put("restricted", "secret.txt", b"classified", "text/plain")
+            .unwrap();
+        let existing_id = st
+            .engine
+            .put("allowed", "copied.txt", b"keep me", "text/plain")
+            .unwrap();
+
+        let foreign = send(
+            app(st.clone()),
+            Request::builder()
+                .method("POST")
+                .uri("/restore/allowed/copied.txt")
+                .header(header::AUTHORIZATION, &basic)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"object_id":"{secret_id}"}}"#)))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st.engine.get("allowed", "copied.txt").unwrap().unwrap(),
+            b"keep me",
+            "a foreign version replaced unrelated destination bytes"
+        );
+        assert_eq!(
+            st.engine.history("allowed", "copied.txt").unwrap(),
+            vec![existing_id],
+            "a rejected restore changed the destination history"
+        );
+        assert_eq!(foreign.status(), StatusCode::BAD_REQUEST);
+
+        let old_id = st
+            .engine
+            .put("allowed", "versioned.txt", b"old bytes", "text/plain")
+            .unwrap();
+        let new_id = st
+            .engine
+            .put("allowed", "versioned.txt", b"new bytes", "text/plain")
+            .unwrap();
+        let valid = send(
+            app(st.clone()),
+            Request::builder()
+                .method("POST")
+                .uri("/restore/allowed/versioned.txt")
+                .header(header::AUTHORIZATION, basic)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"object_id":"{old_id}"}}"#)))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(valid.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            st.engine.get("allowed", "versioned.txt").unwrap().unwrap(),
+            b"old bytes"
+        );
+        assert_eq!(
+            st.engine.history("allowed", "versioned.txt").unwrap(),
+            vec![old_id, new_id, old_id]
+        );
+        assert_eq!(
+            st.engine.get("allowed", "copied.txt").unwrap().unwrap(),
+            b"keep me"
+        );
+    }
 }

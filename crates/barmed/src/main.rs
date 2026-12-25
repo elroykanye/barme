@@ -333,6 +333,21 @@ fn resolve_master_key(data_dir: &str) -> Result<[u8; 32], Box<dyn std::error::Er
     Ok(key)
 }
 
+/// Own the volume before resolving a key that may be created inside it, then
+/// transfer that same ownership into the engine without an unlock/relock gap.
+fn open_engine(
+    data_dir: &str,
+    policy: Policy,
+) -> Result<Engine, Box<dyn std::error::Error>> {
+    let volume_guard = Engine::acquire_volume(data_dir)?;
+    let master_key = resolve_master_key(data_dir)?;
+    Ok(Engine::open_encrypted_with_guard(
+        volume_guard,
+        policy,
+        &master_key,
+    )?)
+}
+
 fn decode_key(hexed: &str) -> Option<[u8; 32]> {
     let bytes = hex::decode(hexed.trim()).ok()?;
     <[u8; 32]>::try_from(bytes.as_slice()).ok()
@@ -446,11 +461,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tenant: config.default_policy.tenant.clone(),
         policy_name: config.default_policy.policy_name.clone(),
     };
-    // Master key for encrypting access-key secrets at rest. Resolved from
-    // BARME_MASTER_KEY, else a 0600 key file in the data dir, else freshly
-    // generated on first boot.
-    let master_key = resolve_master_key(&config.data_dir)?;
-    let mut engine = Engine::open_encrypted(&config.data_dir, policy, &master_key)?;
+    // Volume ownership precedes master-key resolution because first boot may
+    // create master.key inside the data directory.
+    let mut engine = open_engine(&config.data_dir, policy)?;
     tracing::info!("on-disk format v{}", engine.format_version());
     if engine.recovered_temp() > 0 {
         tracing::warn!(
@@ -621,4 +634,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::try_join!(s3, native, cdn)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use barme_core::KeyRecord;
+
+    #[test]
+    fn fresh_owned_startup_reopens_encrypted_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_str().unwrap();
+        let engine = open_engine(data_dir, Policy::default()).unwrap();
+        engine
+            .create_key(&KeyRecord {
+                access_key: "reopen-check".into(),
+                secret_key: "synthetic-secret".into(),
+                read_only: false,
+                pots: vec![],
+                created_at: String::new(),
+            })
+            .unwrap();
+        drop(engine);
+
+        let reopened = open_engine(data_dir, Policy::default()).unwrap();
+        assert_eq!(
+            reopened
+                .get_key("reopen-check")
+                .unwrap()
+                .unwrap()
+                .secret_key,
+            "synthetic-secret"
+        );
+    }
 }

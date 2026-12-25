@@ -25,7 +25,7 @@ use axum::{
     Router,
 };
 use barme_auth::{authorize, verify_sigv4, Action, Credentials, Principal, SignedRequest};
-use barme_engine::{Engine, EngineError, ObjectPage, PartMeta};
+use barme_engine::{CompletePart, Engine, EngineError, ObjectPage, PartMeta};
 use futures_util::{StreamExt, TryStreamExt};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
@@ -86,7 +86,8 @@ impl IntoResponse for S3Error {
 #[derive(Clone)]
 pub struct S3State {
     pub engine: Arc<Engine>,
-    /// Largest accepted upload body, in bytes. Enforced by the router.
+    /// Largest accepted upload body and completed multipart object, in original
+    /// bytes. Enforced by the router and multipart completion path.
     pub max_upload_bytes: usize,
 }
 
@@ -272,11 +273,12 @@ async fn post_object(
         let bytes = axum::body::to_bytes(body, MAX_COMPLETE_BODY)
             .await
             .map_err(|e| S3Error::BadRequest(format!("reading complete body: {e}")))?;
-        let order = parse_complete_parts(&bytes);
+        let parts = parse_complete_parts(&bytes)?;
         let engine = st.engine.clone();
+        let max = st.max_upload_bytes as u64;
         let uid = upload_id.clone();
         let object_id = tokio::task::spawn_blocking(move || {
-            engine.complete_multipart(&uid, &order)
+            engine.complete_multipart_checked(&uid, &parts, max)
         })
         .await
         .map_err(|e| S3Error::Internal(e.to_string()))??;
@@ -665,25 +667,160 @@ fn decode_continuation_token(token: &str) -> Result<String, S3Error> {
         .map_err(|_| S3Error::BadRequest("continuation-token is not a token we issued".into()))
 }
 
-/// Pull the `<PartNumber>` values out of a CompleteMultipartUpload body, in the
-/// order they appear. A tiny hand parser: the body is small and its shape fixed,
-/// so this avoids an XML dependency. An empty result tells the engine to fall
-/// back to every staged part in ascending order.
-fn parse_complete_parts(body: &[u8]) -> Vec<u32> {
-    const OPEN: &str = "<PartNumber>";
-    const CLOSE: &str = "</PartNumber>";
-    let text = String::from_utf8_lossy(body);
-    let mut rest = text.as_ref();
-    let mut out = Vec::new();
-    while let Some(start) = rest.find(OPEN) {
-        rest = &rest[start + OPEN.len()..];
-        let Some(end) = rest.find(CLOSE) else { break };
-        if let Ok(n) = rest[..end].trim().parse::<u32>() {
-            out.push(n);
-        }
-        rest = &rest[end + CLOSE.len()..];
+/// Decode XML character references in one text node. CompleteMultipartUpload
+/// ETags are returned by S3 with quotes, and standard SDK serializers encode
+/// those quotes as `&quot;`; comparing the entity spelling with the staged digest
+/// would reject an otherwise valid completion.
+fn xml_unescape_text(text: &str) -> Result<String, S3Error> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let entity = &rest[amp + 1..];
+        let semi = entity
+            .find(';')
+            .ok_or_else(|| S3Error::BadRequest("unterminated XML entity".into()))?;
+        let name = &entity[..semi];
+        let decoded = match name {
+            "quot" => '"',
+            "apos" => '\'',
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            _ if name.starts_with("#x") => u32::from_str_radix(&name[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| S3Error::BadRequest("invalid XML entity".into()))?,
+            _ if name.starts_with('#') => name[1..]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| S3Error::BadRequest("invalid XML entity".into()))?,
+            _ => return Err(S3Error::BadRequest("unknown XML entity".into())),
+        };
+        out.push(decoded);
+        rest = &entity[semi + 1..];
     }
-    out
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Parse the fixed CompleteMultipartUpload schema and return part numbers in
+/// client order. This is deliberately small, but it is not a best-effort text
+/// search: malformed or incomplete XML must not turn into an empty order, since
+/// empty order has the separate engine meaning "complete every staged part".
+fn parse_complete_parts(body: &[u8]) -> Result<Vec<CompletePart>, S3Error> {
+    const ROOT: &str = "CompleteMultipartUpload";
+    let text = std::str::from_utf8(body)
+        .map_err(|_| S3Error::BadRequest("malformed CompleteMultipartUpload XML".into()))?;
+    let mut document = text.trim();
+
+    if document.starts_with("<?xml") {
+        let declaration_end = document.find("?>").ok_or_else(|| {
+            S3Error::BadRequest("malformed CompleteMultipartUpload XML".into())
+        })?;
+        document = document[declaration_end + 2..].trim_start();
+    }
+
+    let open_end = document.find('>').ok_or_else(|| {
+        S3Error::BadRequest("malformed CompleteMultipartUpload XML".into())
+    })?;
+    let root_open = &document[..=open_end];
+    let root_prefix = format!("<{ROOT}");
+    if !root_open.starts_with(&root_prefix)
+        || !matches!(
+            root_open.as_bytes().get(root_prefix.len()),
+            Some(b'>') | Some(b' ' | b'\t' | b'\r' | b'\n')
+        )
+    {
+        return Err(S3Error::BadRequest(
+            "expected CompleteMultipartUpload XML".into(),
+        ));
+    }
+    let root_close = format!("</{ROOT}>");
+    if !document.ends_with(&root_close) {
+        return Err(S3Error::BadRequest(
+            "malformed CompleteMultipartUpload XML".into(),
+        ));
+    }
+
+    let content_end = document.len() - root_close.len();
+    let mut rest = &document[open_end + 1..content_end];
+    let mut out = Vec::new();
+
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let part_body = rest
+            .strip_prefix("<Part>")
+            .ok_or_else(|| S3Error::BadRequest("expected Part element".into()))?;
+        let part_end = part_body
+            .find("</Part>")
+            .ok_or_else(|| S3Error::BadRequest("unterminated Part element".into()))?;
+        let mut fields = &part_body[..part_end];
+        let mut part_number = None;
+        let mut etag = None;
+
+        loop {
+            fields = fields.trim_start();
+            if fields.is_empty() {
+                break;
+            }
+            if let Some(after_open) = fields.strip_prefix("<PartNumber>") {
+                if part_number.is_some() {
+                    return Err(S3Error::BadRequest("duplicate PartNumber".into()));
+                }
+                let end = after_open
+                    .find("</PartNumber>")
+                    .ok_or_else(|| S3Error::BadRequest("unterminated PartNumber".into()))?;
+                let parsed = after_open[..end]
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| S3Error::BadRequest("invalid PartNumber".into()))?;
+                part_number = Some(parsed);
+                fields = &after_open[end + "</PartNumber>".len()..];
+            } else if let Some(after_open) = fields.strip_prefix("<ETag>") {
+                if etag.is_some() {
+                    return Err(S3Error::BadRequest("duplicate ETag".into()));
+                }
+                let end = after_open
+                    .find("</ETag>")
+                    .ok_or_else(|| S3Error::BadRequest("unterminated ETag".into()))?;
+                let supplied = xml_unescape_text(after_open[..end].trim())?;
+                let supplied = supplied
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .unwrap_or(&supplied);
+                if supplied.is_empty() {
+                    return Err(S3Error::BadRequest("empty ETag".into()));
+                }
+                etag = Some(supplied.to_string());
+                fields = &after_open[end + "</ETag>".len()..];
+            } else {
+                return Err(S3Error::BadRequest(
+                    "unexpected CompleteMultipartUpload field".into(),
+                ));
+            }
+        }
+
+        out.push(CompletePart {
+            part_number: part_number
+                .ok_or_else(|| S3Error::BadRequest("missing PartNumber".into()))?,
+            etag: etag.ok_or_else(|| S3Error::BadRequest("missing ETag".into()))?,
+        });
+        rest = &part_body[part_end + "</Part>".len()..];
+    }
+
+    if out.is_empty() {
+        return Err(S3Error::BadRequest(
+            "CompleteMultipartUpload requires at least one Part".into(),
+        ));
+    }
+    Ok(out)
 }
 
 // ---- XML responses ----
@@ -870,6 +1007,32 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
+    #[test]
+    fn complete_multipart_parser_decodes_aws_sdk_escaped_etags() {
+        let body = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Part><ETag>&quot;first&quot;</ETag><PartNumber>1</PartNumber></Part>
+                <Part><PartNumber>2</PartNumber><ETag>&quot;second&quot;</ETag></Part>
+            </CompleteMultipartUpload>"#;
+
+        let parsed = parse_complete_parts(body);
+        assert!(parsed.is_ok(), "valid CompleteMultipartUpload XML should parse");
+        let parsed = parsed.ok().expect("parser success asserted above");
+        assert_eq!(
+            parsed,
+            vec![
+                CompletePart {
+                    part_number: 1,
+                    etag: "first".into(),
+                },
+                CompletePart {
+                    part_number: 2,
+                    etag: "second".into(),
+                },
+            ]
+        );
+    }
+
     // Open-mode state (no credentials), so these tests exercise the routes, not
     // the signing path; SigV4 itself is tested in barme-auth.
     fn state() -> S3State {
@@ -958,6 +1121,72 @@ mod tests {
         let start = haystack.find(open).expect("open marker") + open.len();
         let end = haystack[start..].find(close).expect("close marker");
         haystack[start..start + end].to_string()
+    }
+
+    async fn initiate_test_multipart(app: &axum::Router, bucket: &str, key: &str) -> String {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/{bucket}/{key}?uploads"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let xml = res.into_body().collect().await.unwrap().to_bytes();
+        between(&String::from_utf8_lossy(&xml), "<UploadId>", "</UploadId>")
+    }
+
+    async fn put_test_part(
+        app: &axum::Router,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: Vec<u8>,
+    ) -> String {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/{bucket}/{key}?partNumber={part_number}&uploadId={upload_id}"
+                    ))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        res.headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn complete_test_multipart(
+        app: &axum::Router,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        body: impl Into<Body>,
+    ) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/{bucket}/{key}?uploadId={upload_id}"))
+                    .body(body.into())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1171,6 +1400,7 @@ mod tests {
         // Two parts, large enough that each spans several chunks.
         let p1 = vec![b'a'; 200_000];
         let p2 = vec![b'b'; 90_000];
+        let mut etags = Vec::new();
         for (n, data) in [(1u32, &p1), (2u32, &p2)] {
             let res = app
                 .clone()
@@ -1184,14 +1414,25 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(res.status(), StatusCode::OK);
-            assert!(res.headers().contains_key(header::ETAG));
+            etags.push(
+                res.headers()
+                    .get(header::ETAG)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            );
         }
 
         // Complete, naming both parts in order.
-        let complete = "<CompleteMultipartUpload>\
-             <Part><PartNumber>1</PartNumber></Part>\
-             <Part><PartNumber>2</PartNumber></Part>\
-             </CompleteMultipartUpload>";
+        let complete = format!(
+            "<CompleteMultipartUpload>\
+             <Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part>\
+             <Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part>\
+             </CompleteMultipartUpload>",
+            etags[0].replace('"', "&quot;"),
+            etags[1].replace('"', "&quot;"),
+        );
         let res = app
             .clone()
             .oneshot(
@@ -1221,6 +1462,137 @@ mod tests {
         let mut expected = p1.clone();
         expected.extend_from_slice(&p2);
         assert_eq!(got.len(), expected.len());
+        assert_eq!(&got[..], &expected[..]);
+    }
+
+    #[tokio::test]
+    async fn multipart_complete_enforces_aggregate_upload_limit() {
+        let mut st = state();
+        st.max_upload_bytes = 300_000;
+        let app = app(st);
+        let upload_id = initiate_test_multipart(&app, "vids", "too-big.bin").await;
+        let etag1 = put_test_part(
+            &app,
+            "vids",
+            "too-big.bin",
+            &upload_id,
+            1,
+            vec![b'a'; 200_000],
+        )
+        .await;
+        let etag2 = put_test_part(
+            &app,
+            "vids",
+            "too-big.bin",
+            &upload_id,
+            2,
+            vec![b'b'; 200_000],
+        )
+        .await;
+        let body = format!(
+            "<CompleteMultipartUpload>\
+             <Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part>\
+             <Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part>\
+             </CompleteMultipartUpload>"
+        );
+
+        let res = complete_test_multipart(&app, "vids", "too-big.bin", &upload_id, body).await;
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            status(&app, "HEAD", "/vids/too-big.bin").await,
+            StatusCode::NOT_FOUND,
+            "aggregate-limit rejection committed an object pointer"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_multipart_completions_do_not_commit_or_consume_parts() {
+        let app = app(state());
+        let upload_id = initiate_test_multipart(&app, "vids", "strict.bin").await;
+        let etag1 = put_test_part(
+            &app,
+            "vids",
+            "strict.bin",
+            &upload_id,
+            1,
+            vec![b'a'; 200_000],
+        )
+        .await;
+        let etag2 = put_test_part(
+            &app,
+            "vids",
+            "strict.bin",
+            &upload_id,
+            2,
+            vec![b'b'; 90_000],
+        )
+        .await;
+
+        let invalid_bodies = [
+            String::new(),
+            "<DefinitelyNotComplete/>".to_string(),
+            format!(
+                "<CompleteMultipartUpload>\
+                 <Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part>\
+                 <Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part>\
+                 </CompleteMultipartUpload>"
+            ),
+            format!(
+                "<CompleteMultipartUpload>\
+                 <Part><PartNumber>3</PartNumber><ETag>{etag1}</ETag></Part>\
+                 </CompleteMultipartUpload>"
+            ),
+            "<CompleteMultipartUpload>\
+             <Part><PartNumber>1</PartNumber><ETag>&quot;wrong&quot;</ETag></Part>\
+             </CompleteMultipartUpload>"
+                .to_string(),
+        ];
+
+        for body in invalid_bodies {
+            let res = complete_test_multipart(&app, "vids", "strict.bin", &upload_id, body).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                status(&app, "HEAD", "/vids/strict.bin").await,
+                StatusCode::NOT_FOUND,
+                "invalid completion committed an object pointer"
+            );
+            assert_eq!(
+                status(
+                    &app,
+                    "GET",
+                    &format!("/vids/strict.bin?uploadId={upload_id}")
+                )
+                .await,
+                StatusCode::OK,
+                "invalid completion consumed the staged upload"
+            );
+        }
+
+        let valid = format!(
+            "<CompleteMultipartUpload>\
+             <Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part>\
+             <Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part>\
+             </CompleteMultipartUpload>",
+            etag1.replace('"', "&quot;"),
+            etag2.replace('"', "&quot;"),
+        );
+        let res = complete_test_multipart(&app, "vids", "strict.bin", &upload_id, valid).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/vids/strict.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let got = res.into_body().collect().await.unwrap().to_bytes();
+        let mut expected = vec![b'a'; 200_000];
+        expected.extend_from_slice(&vec![b'b'; 90_000]);
         assert_eq!(&got[..], &expected[..]);
     }
 
@@ -1646,7 +2018,8 @@ mod tests {
             .unwrap();
         let xml = res.into_body().collect().await.unwrap().to_bytes();
         let uid = between(&String::from_utf8_lossy(&xml), "<UploadId>", "</UploadId>");
-        app.clone()
+        let part = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
@@ -1656,7 +2029,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let complete = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber></Part></CompleteMultipartUpload>";
+        let part_etag = part.headers().get(header::ETAG).unwrap().to_str().unwrap();
+        let complete = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>\
+             <ETag>{}</ETag></Part></CompleteMultipartUpload>",
+            part_etag.replace('"', "&quot;"),
+        );
         let res = app
             .clone()
             .oneshot(

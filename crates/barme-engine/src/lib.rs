@@ -18,6 +18,7 @@ use barme_core::{
     Annotation, Chunking, Fidelity, Hash, Manifest, Original, Quality, Route, Storage, Webhook,
     MANIFEST_VERSION,
 };
+pub use barme_store::VolumeGuard;
 use barme_store::{Store, StoreError};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -61,6 +62,14 @@ pub enum EngineError {
     /// Reassembled bytes don't match the digest the manifest recorded.
     #[error("integrity: object {0} did not reassemble to its recorded digest")]
     Integrity(Hash),
+    /// Restore is rollback within one key's version history, not adoption of an
+    /// arbitrary manifest from elsewhere in the store.
+    #[error("restore version {object_id} is not in the history of {bucket}/{key}")]
+    InvalidRestoreVersion {
+        bucket: String,
+        key: String,
+        object_id: Hash,
+    },
     /// A write or delete was refused because the object is locked until a time
     /// still in the future.
     #[error("locked: {0}/{1} is locked until {2}")]
@@ -85,6 +94,12 @@ pub enum EngineError {
     /// CompleteMultipartUpload named a part number that was never uploaded.
     #[error("invalid part: {0} was not uploaded")]
     InvalidPart(u32),
+    /// CompleteMultipartUpload parts must be named once in increasing order.
+    #[error("invalid part order")]
+    InvalidPartOrder,
+    /// CompleteMultipartUpload supplied an ETag that does not match the part.
+    #[error("invalid ETag for part {0}")]
+    InvalidPartEtag(u32),
 }
 
 impl EngineError {
@@ -97,6 +112,9 @@ impl EngineError {
             self,
             EngineError::InvalidKey(_)
                 | EngineError::InvalidPart(_)
+                | EngineError::InvalidPartOrder
+                | EngineError::InvalidPartEtag(_)
+                | EngineError::InvalidRestoreVersion { .. }
                 | EngineError::Store(StoreError::BadBucket(_))
         )
     }
@@ -209,19 +227,15 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Acquire exclusive data-directory ownership before any caller-managed
+    /// startup work touches that directory. Consume the returned guard with
+    /// [`open_encrypted_with_guard`](Self::open_encrypted_with_guard).
+    pub fn acquire_volume(root: impl AsRef<Path>) -> Result<VolumeGuard> {
+        Ok(VolumeGuard::acquire(root)?)
+    }
+
     pub fn open(root: impl AsRef<Path>, policy: Policy) -> Result<Self> {
-        Ok(Engine {
-            store: Store::open(root)?,
-            policy,
-            write_hook: None,
-            key_locks: (0..KEY_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
-            multipart: Mutex::new(HashMap::new()),
-            mp_counter: AtomicU64::new(0),
-            gc_sweeps: AtomicU64::new(0),
-            gc_condemned_total: AtomicU64::new(0),
-            gc_erased_total: AtomicU64::new(0),
-            gc_last_live: AtomicU64::new(0),
-        })
+        Ok(Self::from_store(Store::open(root)?, policy))
     }
 
     /// Open with a 32-byte master key so access-key secrets are encrypted at
@@ -232,8 +246,28 @@ impl Engine {
         policy: Policy,
         master_key: &[u8; 32],
     ) -> Result<Self> {
-        Ok(Engine {
-            store: Store::open_encrypted(root, master_key)?,
+        Ok(Self::from_store(
+            Store::open_encrypted(root, master_key)?,
+            policy,
+        ))
+    }
+
+    /// Open an encrypted store using data-directory ownership acquired before
+    /// caller-managed startup initialization. No unlock/relock occurs.
+    pub fn open_encrypted_with_guard(
+        volume_guard: VolumeGuard,
+        policy: Policy,
+        master_key: &[u8; 32],
+    ) -> Result<Self> {
+        Ok(Self::from_store(
+            Store::open_encrypted_with_guard(volume_guard, master_key)?,
+            policy,
+        ))
+    }
+
+    fn from_store(store: Store, policy: Policy) -> Self {
+        Engine {
+            store,
             policy,
             write_hook: None,
             key_locks: (0..KEY_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
@@ -243,7 +277,7 @@ impl Engine {
             gc_condemned_total: AtomicU64::new(0),
             gc_erased_total: AtomicU64::new(0),
             gc_last_live: AtomicU64::new(0),
-        })
+        }
     }
 
     /// Lock the commit shard for a key. Held across the pointer read-modify-write
@@ -494,14 +528,72 @@ impl Engine {
     /// `order` is the client's part list; empty means every staged part,
     /// ascending. Returns the object id, which is also the completed ETag.
     pub fn complete_multipart(&self, upload_id: &str, order: &[u32]) -> Result<Hash> {
-        // Take the upload out up front so a second concurrent complete can't
-        // double-commit. On any error we don't reinsert; the client retries fresh.
-        let mut staged = self
-            .multipart
-            .lock()
-            .unwrap()
+        self.complete_multipart_with_limit(upload_id, order, u64::MAX)
+    }
+
+    /// Finish a multipart upload while enforcing a limit on the completed
+    /// object's original-byte size. The selected parts are accounted before
+    /// any chunk is decoded or the object pointer is committed.
+    pub fn complete_multipart_with_limit(
+        &self,
+        upload_id: &str,
+        order: &[u32],
+        max_bytes: u64,
+    ) -> Result<Hash> {
+        self.complete_multipart_inner(upload_id, order, max_bytes, None)
+    }
+
+    /// Complete an S3 multipart request after atomically checking its ordered
+    /// part numbers and ETags. Validation happens while the upload is still in
+    /// the in-flight map, so bad client input does not consume staged parts.
+    pub fn complete_multipart_checked(
+        &self,
+        upload_id: &str,
+        parts: &[CompletePart],
+        max_bytes: u64,
+    ) -> Result<Hash> {
+        let order: Vec<u32> = parts.iter().map(|part| part.part_number).collect();
+        self.complete_multipart_inner(upload_id, &order, max_bytes, Some(parts))
+    }
+
+    fn complete_multipart_inner(
+        &self,
+        upload_id: &str,
+        order: &[u32],
+        max_bytes: u64,
+        checked_parts: Option<&[CompletePart]>,
+    ) -> Result<Hash> {
+        // S3 request validation happens before removal so a corrected request
+        // can retry. Once validated, take the upload out while holding the same
+        // lock so a second concurrent complete cannot double-commit. Errors in
+        // decode or commit retain the established consume-on-attempt behavior.
+        let mut uploads = self.multipart.lock().unwrap();
+        if let Some(parts) = checked_parts {
+            let staged = uploads
+                .get(upload_id)
+                .ok_or_else(|| EngineError::NoSuchUpload(upload_id.to_string()))?;
+            if parts.is_empty() {
+                return Err(EngineError::InvalidPartOrder);
+            }
+            let mut previous = 0u32;
+            for requested in parts {
+                if requested.part_number <= previous {
+                    return Err(EngineError::InvalidPartOrder);
+                }
+                let staged_part = staged
+                    .parts
+                    .get(&requested.part_number)
+                    .ok_or(EngineError::InvalidPart(requested.part_number))?;
+                if requested.etag != staged_part.etag {
+                    return Err(EngineError::InvalidPartEtag(requested.part_number));
+                }
+                previous = requested.part_number;
+            }
+        }
+        let mut staged = uploads
             .remove(upload_id)
             .ok_or_else(|| EngineError::NoSuchUpload(upload_id.to_string()))?;
+        drop(uploads);
 
         // Release the in-flight pins on every exit from here on. On success the
         // chunks are reachable through the new pointer; on any failure below
@@ -518,6 +610,20 @@ impl Engine {
         } else {
             order.to_vec()
         };
+
+        // A per-part limit is not an object limit: several individually valid
+        // parts may exceed the configured maximum when combined. Validate the
+        // exact selected order before decoding chunks or committing a manifest.
+        let mut completed_size = 0u64;
+        for pn in &order {
+            let part = staged.parts.get(pn).ok_or(EngineError::InvalidPart(*pn))?;
+            completed_size = completed_size
+                .checked_add(part.orig_size)
+                .ok_or(EngineError::TooLarge { limit: max_bytes })?;
+            if completed_size > max_bytes {
+                return Err(EngineError::TooLarge { limit: max_bytes });
+            }
+        }
 
         let decoder = barme_codec::decoder_for(&staged.codec_name)?;
         let mut all_chunks: Vec<Hash> = Vec::new();
@@ -1124,14 +1230,21 @@ impl Engine {
 
     // ---- versions, diff, verify ----
 
-    /// Roll a key's pointer forward to an existing manifest (an older version,
-    /// usually). The manifest must already be in the store. Honors the lock.
+    /// Roll a key's pointer forward to one of that same key's prior versions.
+    /// Honors the object lock and rejects manifests from other keys or pots.
     pub fn restore_version(&self, bucket: &str, key: &str, object_id: &Hash) -> Result<()> {
         self.ensure_unlocked(bucket, key)?;
+        let _commit = self.key_lock(bucket, key);
+        if !self.store.pointers.history(bucket, key)?.contains(object_id) {
+            return Err(EngineError::InvalidRestoreVersion {
+                bucket: bucket.into(),
+                key: key.into(),
+                object_id: *object_id,
+            });
+        }
         if self.store.manifests.get(object_id)?.is_none() {
             return Err(EngineError::DanglingPointer(*object_id));
         }
-        let _commit = self.key_lock(bucket, key);
         self.store.pointers.set(bucket, key, object_id)?;
         self.store.reverse.add(object_id, bucket, key)?;
         Ok(())
@@ -1420,6 +1533,13 @@ struct EffectivePolicy {
 pub struct PartMeta {
     pub etag: String,
     pub size: u64,
+}
+
+/// One client-selected part in an S3 CompleteMultipartUpload request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletePart {
+    pub part_number: u32,
+    pub etag: String,
 }
 
 /// One object in a listing. Everything a mirroring tool needs to decide whether
