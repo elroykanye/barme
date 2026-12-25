@@ -1,9 +1,7 @@
 name: qualification artifacts
 
 on:
-  pull_request:
-    paths:
-      - .github/workflows/qualification-artifacts.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
