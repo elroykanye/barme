@@ -1,0 +1,97 @@
+name: qualification artifact smoke
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/qualification-artifact-smoke.yml
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  ARTIFACT_RUN_ID: 51773080811
+  ARTIFACT_NAME: barme-qualification-88b930d-linux
+  CANDIDATE_SHA: 88b930d78001f32dccc4aa69a575bee4c0f9104b
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download exact retained bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: bundle
+          repository: ${{ github.repository }}
+          run-id: ${{ env.ARTIFACT_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Replay checksums and binary identity
+        working-directory: bundle
+        run: |
+          sha256sum -c SHA256SUMS
+          grep -Fx "candidate_sha=$CANDIDATE_SHA" provenance.txt
+          chmod +x barmed-linux-x86_64
+          test "$(./barmed-linux-x86_64 --version)" = "barmed 1.1.0"
+
+      - name: Verify OCI identity and runtime contract
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import tarfile
+
+          bundle = pathlib.Path("bundle")
+          provenance = dict(
+              line.split("=", 1)
+              for line in (bundle / "provenance.txt").read_text().splitlines()
+              if "=" in line
+          )
+
+          with tarfile.open(bundle / "barme-image-linux-amd64.oci.tar") as archive:
+              def read_json(name):
+                  member = archive.extractfile(name)
+                  assert member is not None, f"missing {name}"
+                  return json.loads(member.read())
+
+              def read_blob(digest):
+                  algorithm, value = digest.split(":", 1)
+                  assert algorithm == "sha256"
+                  member = archive.extractfile(f"blobs/sha256/{value}")
+                  assert member is not None, f"missing blob {digest}"
+                  raw = member.read()
+                  assert hashlib.sha256(raw).hexdigest() == value
+                  return json.loads(raw)
+
+              layout = read_json("oci-layout")
+              assert layout == {"imageLayoutVersion": "1.0.0"}
+              index = read_json("index.json")
+              top = index["manifests"]
+              assert len(top) == 1
+              assert top[0]["digest"] == provenance["image_digest"]
+
+              nested = read_blob(top[0]["digest"])
+              matches = [
+                  item
+                  for item in nested["manifests"]
+                  if item.get("platform", {}).get("os") == "linux"
+                  and item.get("platform", {}).get("architecture") == "amd64"
+              ]
+              assert len(matches) == 1
+              manifest = read_blob(matches[0]["digest"])
+              config = read_blob(manifest["config"]["digest"])
+              assert config["os"] == "linux"
+              assert config["architecture"] == "amd64"
+              assert config["config"]["Entrypoint"] == ["barmed"]
+              assert "BARME_DATA_DIR=/data" in config["config"]["Env"]
+
+          print(
+              "ARTIFACT_SMOKE=PASS",
+              f"candidate={provenance['candidate_sha']}",
+              f"image_digest={provenance['image_digest']}",
+              "platform=linux/amd64",
+              "entrypoint=barmed",
+          )
+          PY
