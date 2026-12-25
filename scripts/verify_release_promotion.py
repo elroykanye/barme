@@ -57,6 +57,16 @@ def require_sha256(value: object, label: str, *, prefixed: bool = False) -> str:
     return value
 
 
+def normalize_artifact_digest(value: object, label: str) -> str:
+    """Normalize upload-artifact output and API digest forms to sha256:<hex>."""
+    if not isinstance(value, str):
+        raise ContractError(f"{label} must be a string")
+    raw = value.removeprefix("sha256:")
+    if not SHA256_RE.fullmatch(raw):
+        raise ContractError(f"{label} is not a SHA-256 digest")
+    return f"sha256:{raw}"
+
+
 def parse_sums(path: Path) -> dict[str, str]:
     sums: dict[str, str] = {}
     try:
@@ -92,11 +102,12 @@ def verify(
 ) -> dict[str, Any]:
     if not SOURCE_RE.fullmatch(expected_source):
         raise ContractError("expected source must be a full 40-character commit SHA")
-    require_sha256(expected_bundle_digest, "expected bundle digest", prefixed=True)
-    require_sha256(
+    expected_bundle_digest = normalize_artifact_digest(
+        expected_bundle_digest, "expected bundle digest"
+    )
+    expected_qualification_digest = normalize_artifact_digest(
         expected_qualification_digest,
         "expected qualification digest",
-        prefixed=True,
     )
 
     provenance = read_json(bundle / "provenance.json")
@@ -134,11 +145,15 @@ def verify(
         ("source_tree_sha", source_tree),
         ("version", expected_version),
         ("bundle_artifact_id", expected_bundle_id),
-        ("bundle_artifact_digest", expected_bundle_digest),
         ("image_digest", image_digest),
     ):
         if str(qualification.get(field)) != expected:
             raise ContractError(f"qualification {field} does not match")
+    if normalize_artifact_digest(
+        qualification.get("bundle_artifact_digest"),
+        "qualification bundle artifact digest",
+    ) != expected_bundle_digest:
+        raise ContractError("qualification bundle_artifact_digest does not match")
     if qualification.get("file_sha256") != observed_files:
         raise ContractError("qualification file digests do not match retained bytes")
 

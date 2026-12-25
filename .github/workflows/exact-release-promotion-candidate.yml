@@ -1,14 +1,12 @@
 name: exact release promotion candidate
 
 on:
-  pull_request:
-    paths:
-      - .github/workflows/exact-release-promotion-candidate.yml
-      - scripts/verify_release_promotion.py
-      - scripts/test_verify_release_promotion.py
-      - Cargo.toml
-      - Cargo.lock
-      - RELEASE_NOTES.md
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full reviewed versioned source commit to qualify once
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -37,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.source_sha }}
 
       - name: Bind exact source and version
         id: identity
@@ -45,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           source_sha=$(git rev-parse HEAD)
-          test "$source_sha" = "${{ github.event.pull_request.head.sha }}"
+          test "$source_sha" = "${{ inputs.source_sha }}"
           source_tree_sha=$(git rev-parse 'HEAD^{tree}')
           source_short=${source_sha:0:12}
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)

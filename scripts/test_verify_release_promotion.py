@@ -107,6 +107,28 @@ class PromotionContractTest(unittest.TestCase):
             self.assertEqual(plan["source_sha"], SOURCE)
             self.assertEqual(plan["oci_image_digest"], IMAGE_DIGEST)
 
+    def test_accepts_unprefixed_upload_artifact_digest_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, qualification_dir = self.fixture(Path(tmp))
+            qualification_path = qualification_dir / "qualification.json"
+            qualification = json.loads(qualification_path.read_text())
+            qualification["bundle_artifact_digest"] = BUNDLE_DIGEST.removeprefix(
+                "sha256:"
+            )
+            qualification_path.write_text(json.dumps(qualification) + "\n")
+            plan = self.run_verify(
+                bundle,
+                qualification_dir,
+                expected_bundle_digest=BUNDLE_DIGEST.removeprefix("sha256:"),
+                expected_qualification_digest=QUALIFICATION_DIGEST.removeprefix(
+                    "sha256:"
+                ),
+            )
+            self.assertEqual(plan["bundle_artifact"]["digest"], BUNDLE_DIGEST)
+            self.assertEqual(
+                plan["qualification_artifact"]["digest"], QUALIFICATION_DIGEST
+            )
+
     def test_rejects_wrong_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle, qualification_dir = self.fixture(Path(tmp))
