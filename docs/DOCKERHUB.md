@@ -30,7 +30,7 @@ Store and read an object:
 ## Tags
 
 - `latest` — most recent release
-- `1.1.0`, `1.x.y` — pinned versions
+- `1.2.0`, `1.x.y` — pinned versions
 
 ## Image
 

@@ -1,0 +1,481 @@
+name: exact release promotion candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full reviewed versioned source commit to qualify once
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_VERSION: 1.2.0
+
+jobs:
+  contract-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise promotion acceptance and rejection contracts
+        run: python3 -m unittest -v scripts/test_verify_release_promotion.py
+
+  build-once:
+    needs: contract-tests
+    runs-on: ubuntu-latest
+    outputs:
+      source_sha: ${{ steps.identity.outputs.source_sha }}
+      source_short: ${{ steps.identity.outputs.source_short }}
+      source_tree_sha: ${{ steps.identity.outputs.source_tree_sha }}
+      bundle_name: ${{ steps.identity.outputs.bundle_name }}
+      bundle_artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+      bundle_artifact_digest: ${{ steps.bundle.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+
+      - name: Bind exact source and version
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse HEAD)
+          test "$source_sha" = "${{ inputs.source_sha }}"
+          source_tree_sha=$(git rev-parse 'HEAD^{tree}')
+          source_short=${source_sha:0:12}
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test "$version" = "$RELEASE_VERSION"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+          echo "source_short=$source_short" >> "$GITHUB_OUTPUT"
+          echo "source_tree_sha=$source_tree_sha" >> "$GITHUB_OUTPUT"
+          echo "bundle_name=barme-$RELEASE_VERSION-$source_short-retained" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build embedded console
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build installable Linux binary once
+        env:
+          BARME_SKIP_WEB_BUILD: "1"
+        run: cargo build --locked --release -p barmed --features ui
+
+      - name: Stage installable binary
+        run: |
+          mkdir -p retained
+          cp target/release/barmed retained/barmed-linux-x86_64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build OCI image once without publishing
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          tags: barme:qualification-${{ env.RELEASE_VERSION }}-${{ steps.identity.outputs.source_short }}
+          outputs: type=oci,dest=/tmp/barme-image-linux-amd64.oci.tar
+
+      - name: Record replayable provenance and hashes
+        env:
+          SOURCE_SHA: ${{ steps.identity.outputs.source_sha }}
+          SOURCE_TREE_SHA: ${{ steps.identity.outputs.source_tree_sha }}
+          SOURCE_SHORT: ${{ steps.identity.outputs.source_short }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mv /tmp/barme-image-linux-amd64.oci.tar retained/
+          export CARGO_LOCK_SHA256=$(sha256sum Cargo.lock | cut -d' ' -f1)
+          export DOCKERFILE_SHA256=$(sha256sum Dockerfile | cut -d' ' -f1)
+          export RELEASE_NOTES_SHA256=$(sha256sum RELEASE_NOTES.md | cut -d' ' -f1)
+          export RUSTC_VERSION=$(rustc --version)
+          export CARGO_VERSION=$(cargo --version)
+          export NODE_VERSION=$(node --version)
+          export NPM_VERSION=$(npm --version)
+          export DOCKER_VERSION=$(docker --version)
+          export BUILDX_VERSION=$(docker buildx version)
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          provenance = {
+              "source_sha": os.environ["SOURCE_SHA"],
+              "source_tree_sha": os.environ["SOURCE_TREE_SHA"],
+              "version": os.environ["RELEASE_VERSION"],
+              "image_tag": (
+                  f"barme:qualification-{os.environ['RELEASE_VERSION']}-"
+                  f"{os.environ['SOURCE_SHORT']}"
+              ),
+              "image_digest": os.environ["IMAGE_DIGEST"],
+              "inputs": {
+                  "Cargo.lock": os.environ["CARGO_LOCK_SHA256"],
+                  "Dockerfile": os.environ["DOCKERFILE_SHA256"],
+                  "RELEASE_NOTES.md": os.environ["RELEASE_NOTES_SHA256"],
+              },
+              "tools": {
+                  "rustc": os.environ["RUSTC_VERSION"],
+                  "cargo": os.environ["CARGO_VERSION"],
+                  "node": os.environ["NODE_VERSION"],
+                  "npm": os.environ["NPM_VERSION"],
+                  "docker": os.environ["DOCKER_VERSION"],
+                  "buildx": os.environ["BUILDX_VERSION"],
+              },
+              "publishing": False,
+          }
+          Path("retained/provenance.json").write_text(
+              json.dumps(provenance, indent=2, sort_keys=True) + "\n"
+          )
+          PY
+          (
+            cd retained
+            sha256sum \
+              barmed-linux-x86_64 \
+              barme-image-linux-amd64.oci.tar \
+              provenance.json \
+              > SHA256SUMS
+          )
+
+      - name: Retain exact candidate bundle
+        id: bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.identity.outputs.bundle_name }}
+          path: retained/
+          if-no-files-found: error
+          retention-days: 7
+
+  qualify-once:
+    needs: build-once
+    runs-on: ubuntu-latest
+    outputs:
+      qualification_name: ${{ steps.names.outputs.qualification_name }}
+      qualification_artifact_id: ${{ steps.qualification.outputs.artifact-id }}
+      qualification_artifact_digest: ${{ steps.qualification.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-once.outputs.source_sha }}
+
+      - name: Download exact retained bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-once.outputs.bundle_name }}
+          path: bundle
+
+      - name: Replay checksums and installable binary identity
+        working-directory: bundle
+        run: |
+          sha256sum -c SHA256SUMS
+          chmod +x barmed-linux-x86_64
+          test "$(./barmed-linux-x86_64 --version)" = "barmed $RELEASE_VERSION"
+
+      - name: Verify exact OCI identity
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import tarfile
+
+          bundle = pathlib.Path("bundle")
+          provenance = json.loads((bundle / "provenance.json").read_text())
+          with tarfile.open(bundle / "barme-image-linux-amd64.oci.tar") as archive:
+              def read_json(name):
+                  member = archive.extractfile(name)
+                  assert member is not None, f"missing {name}"
+                  return json.loads(member.read())
+
+              def read_blob(digest):
+                  algorithm, value = digest.split(":", 1)
+                  assert algorithm == "sha256"
+                  member = archive.extractfile(f"blobs/sha256/{value}")
+                  assert member is not None, f"missing blob {digest}"
+                  raw = member.read()
+                  assert hashlib.sha256(raw).hexdigest() == value
+                  return json.loads(raw)
+
+              assert read_json("oci-layout") == {"imageLayoutVersion": "1.0.0"}
+              index = read_json("index.json")
+              assert len(index["manifests"]) == 1
+              assert index["manifests"][0]["digest"] == provenance["image_digest"]
+              nested = read_blob(index["manifests"][0]["digest"])
+              matches = [
+                  item for item in nested["manifests"]
+                  if item.get("platform", {}).get("os") == "linux"
+                  and item.get("platform", {}).get("architecture") == "amd64"
+              ]
+              assert len(matches) == 1
+              manifest = read_blob(matches[0]["digest"])
+              config = read_blob(manifest["config"]["digest"])
+              assert config["config"]["Entrypoint"] == ["barmed"]
+              assert "BARME_DATA_DIR=/data" in config["config"]["Env"]
+          print("OCI_IDENTITY=PASS", provenance["image_digest"])
+          PY
+
+      - name: Import exact retained OCI archive
+        run: docker load --input bundle/barme-image-linux-amd64.oci.tar
+
+      - name: Install pinned standard SDK in runner temp
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir barme-sdk-qualification
+          cd barme-sdk-qualification
+          npm init --yes
+          npm install --ignore-scripts --no-audit --no-fund --package-lock=false @aws-sdk/client-s3@3.1090.0
+
+      - name: Run exact-image ordinary and multipart qualification
+        env:
+          SOURCE_SHA: ${{ needs.build-once.outputs.source_sha }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.build-once.outputs.bundle_artifact_id }}
+        run: |
+          set -euo pipefail
+          image_tag=$(python3 -c 'import json; print(json.load(open("bundle/provenance.json"))["image_tag"])')
+          image_digest=$(python3 -c 'import json; print(json.load(open("bundle/provenance.json"))["image_digest"])')
+          test "$(docker run --rm "$image_tag" --version)" = "barmed $RELEASE_VERSION"
+          readonly name=barme-1-2-0-qualification
+          cleanup() {
+            docker rm --force --volumes "$name" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT INT TERM
+          secret=$(openssl rand -hex 24)
+          docker run --detach --rm --name "$name" \
+            --read-only \
+            --tmpfs /data:rw,nosuid,nodev,noexec,size=96m \
+            --publish 127.0.0.1:19000:9000 \
+            --env BARME_MASTER_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
+            --env BARME_ACCESS_KEY=synthetic-ci-qualification \
+            --env BARME_SECRET_KEY="$secret" \
+            "$image_tag" >/dev/null
+          ready=0
+          for _ in $(seq 1 100); do
+            if curl --silent --output /dev/null http://127.0.0.1:19000/; then
+              ready=1
+              break
+            fi
+            docker inspect "$name" >/dev/null
+            sleep 0.1
+          done
+          test "$ready" = 1
+
+          cat >"$RUNNER_TEMP/barme-sdk-qualification/runtime.mjs" <<'JS'
+          import crypto from "node:crypto";
+          import {
+            CompleteMultipartUploadCommand,
+            CreateMultipartUploadCommand,
+            GetObjectCommand,
+            PutObjectCommand,
+            S3Client,
+            UploadPartCommand,
+          } from "@aws-sdk/client-s3";
+
+          const hash = (value) => crypto.createHash("sha256").update(value).digest("hex");
+          const client = new S3Client({
+            endpoint: "http://127.0.0.1:19000",
+            region: "us-east-1",
+            forcePathStyle: true,
+            credentials: {
+              accessKeyId: "synthetic-ci-qualification",
+              secretAccessKey: process.env.BARME_SMOKE_SECRET,
+            },
+            maxAttempts: 1,
+          });
+          try {
+            const ordinary = Buffer.from("barme exact promotion ordinary\n".repeat(1024));
+            await client.send(new PutObjectCommand({
+              Bucket: "synthetic-promotion",
+              Key: "ordinary.bin",
+              Body: ordinary,
+            }));
+            const ordinaryGet = await client.send(new GetObjectCommand({
+              Bucket: "synthetic-promotion",
+              Key: "ordinary.bin",
+            }));
+            const ordinaryObserved = Buffer.from(await ordinaryGet.Body.transformToByteArray());
+            if (!ordinaryObserved.equals(ordinary)) throw new Error("ordinary GET mismatch");
+
+            // A normal S3 multipart shape: every non-final part is at least
+            // 5 MiB; the final part may be smaller.
+            const parts = [
+              Buffer.alloc(5 * 1024 * 1024, "a"),
+              Buffer.alloc(1024 * 1024, "b"),
+            ];
+            const expectedMultipart = Buffer.concat(parts);
+            const created = await client.send(new CreateMultipartUploadCommand({
+              Bucket: "synthetic-promotion",
+              Key: "multipart.bin",
+            }));
+            if (!created.UploadId) throw new Error("missing UploadId");
+            const completedParts = [];
+            for (let index = 0; index < parts.length; index += 1) {
+              const uploaded = await client.send(new UploadPartCommand({
+                Bucket: "synthetic-promotion",
+                Key: "multipart.bin",
+                UploadId: created.UploadId,
+                PartNumber: index + 1,
+                Body: parts[index],
+              }));
+              if (!uploaded.ETag) throw new Error("missing part ETag");
+              completedParts.push({ ETag: uploaded.ETag, PartNumber: index + 1 });
+            }
+            await client.send(new CompleteMultipartUploadCommand({
+              Bucket: "synthetic-promotion",
+              Key: "multipart.bin",
+              UploadId: created.UploadId,
+              MultipartUpload: { Parts: completedParts },
+            }));
+            const multipartGet = await client.send(new GetObjectCommand({
+              Bucket: "synthetic-promotion",
+              Key: "multipart.bin",
+            }));
+            const multipartObserved = Buffer.from(await multipartGet.Body.transformToByteArray());
+            if (!multipartObserved.equals(expectedMultipart)) throw new Error("multipart GET mismatch");
+            console.log(JSON.stringify({
+              result: "PASS",
+              source_sha: process.env.BARME_SOURCE_SHA,
+              bundle_artifact_id: process.env.BARME_BUNDLE_ARTIFACT_ID,
+              sdk: "@aws-sdk/client-s3@3.1090.0",
+              endpoint_scope: "loopback",
+              ordinary: { size: ordinaryObserved.length, sha256: hash(ordinaryObserved) },
+              multipart: {
+                parts: parts.length,
+                size: multipartObserved.length,
+                sha256: hash(multipartObserved),
+              },
+            }));
+          } finally {
+            client.destroy();
+          }
+          JS
+
+          BARME_SMOKE_SECRET="$secret" \
+          BARME_SOURCE_SHA="$SOURCE_SHA" \
+          BARME_BUNDLE_ARTIFACT_ID="$BUNDLE_ARTIFACT_ID" \
+            node "$RUNNER_TEMP/barme-sdk-qualification/runtime.mjs" \
+            > "$RUNNER_TEMP/runtime-receipt.json"
+          docker rm --force --volumes "$name" >/dev/null
+          trap - EXIT INT TERM
+          test -z "$(docker ps --all --quiet --filter name=^/${name}$)"
+          test -z "$(ss -ltnH 'sport = :19000')"
+          echo "RUNTIME_TEARDOWN=PASS container_absent=1 listener_absent=1" \
+            > "$RUNNER_TEMP/teardown.txt"
+          cat "$RUNNER_TEMP/runtime-receipt.json"
+          cat "$RUNNER_TEMP/teardown.txt"
+          echo "IMAGE_DIGEST=$image_digest" >> "$GITHUB_ENV"
+
+      - name: Write exact qualification record
+        env:
+          SOURCE_SHA: ${{ needs.build-once.outputs.source_sha }}
+          SOURCE_TREE_SHA: ${{ needs.build-once.outputs.source_tree_sha }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.build-once.outputs.bundle_artifact_id }}
+          BUNDLE_ARTIFACT_DIGEST: ${{ needs.build-once.outputs.bundle_artifact_digest }}
+        run: |
+          set -euo pipefail
+          mkdir qualification
+          cp "$RUNNER_TEMP/runtime-receipt.json" qualification/
+          cp "$RUNNER_TEMP/teardown.txt" qualification/
+          export RUNTIME_RECEIPT_SHA256=$(sha256sum qualification/runtime-receipt.json | cut -d' ' -f1)
+          export TEARDOWN_SHA256=$(sha256sum qualification/teardown.txt | cut -d' ' -f1)
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          file_sha256 = {}
+          for line in Path("bundle/SHA256SUMS").read_text().splitlines():
+              digest, name = line.split("  ", 1)
+              file_sha256[name] = digest
+          record = {
+              "result": "PASS",
+              "source_sha": os.environ["SOURCE_SHA"],
+              "source_tree_sha": os.environ["SOURCE_TREE_SHA"],
+              "version": os.environ["RELEASE_VERSION"],
+              "bundle_artifact_id": os.environ["BUNDLE_ARTIFACT_ID"],
+              "bundle_artifact_digest": os.environ["BUNDLE_ARTIFACT_DIGEST"],
+              "image_digest": os.environ["IMAGE_DIGEST"],
+              "file_sha256": file_sha256,
+              "checks": {
+                  "checksum_replay": True,
+                  "binary_version": True,
+                  "oci_identity": True,
+                  "sdk_put_get": True,
+                  "sdk_multipart": True,
+                  "teardown": True,
+              },
+              "runtime_receipt_sha256": os.environ["RUNTIME_RECEIPT_SHA256"],
+              "teardown_sha256": os.environ["TEARDOWN_SHA256"],
+              "publishing": False,
+          }
+          Path("qualification/qualification.json").write_text(
+              json.dumps(record, indent=2, sort_keys=True) + "\n"
+          )
+          PY
+
+      - name: Name retained qualification
+        id: names
+        run: echo "qualification_name=barme-$RELEASE_VERSION-${{ needs.build-once.outputs.source_short }}-qualification" >> "$GITHUB_OUTPUT"
+
+      - name: Retain exact qualification record
+        id: qualification
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.names.outputs.qualification_name }}
+          path: qualification/
+          if-no-files-found: error
+          retention-days: 7
+
+  promotion-dry-run:
+    needs: [build-once, qualify-once]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-once.outputs.source_sha }}
+
+      - name: Download exact retained bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-once.outputs.bundle_name }}
+          path: bundle
+
+      - name: Download exact retained qualification
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.qualify-once.outputs.qualification_name }}
+          path: qualification
+
+      - name: Verify and stage non-publishing promotion plan
+        run: |
+          python3 scripts/verify_release_promotion.py \
+            --bundle bundle \
+            --qualification-dir qualification \
+            --expected-source '${{ needs.build-once.outputs.source_sha }}' \
+            --expected-version "$RELEASE_VERSION" \
+            --expected-bundle-id '${{ needs.build-once.outputs.bundle_artifact_id }}' \
+            --expected-bundle-digest '${{ needs.build-once.outputs.bundle_artifact_digest }}' \
+            --expected-qualification-id '${{ needs.qualify-once.outputs.qualification_artifact_id }}' \
+            --expected-qualification-digest '${{ needs.qualify-once.outputs.qualification_artifact_digest }}' \
+            --output promotion-plan.json
+          python3 -c 'import json; p=json.load(open("promotion-plan.json")); assert p["dry_run"] is True and p["publish"] is False'
+
+      - name: Retain dry-run plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: barme-${{ env.RELEASE_VERSION }}-${{ needs.build-once.outputs.source_short }}-promotion-dry-run
+          path: promotion-plan.json
+          if-no-files-found: error
+          retention-days: 7

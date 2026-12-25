@@ -1,62 +1,57 @@
-# barme 1.1.0
+# barme 1.2.0
 
-A deployment can now tell the console where the API and the CDN really are.
-Additive over 1.0: new optional settings, no change to the on-disk format and no
-change to any existing behaviour.
+This release strengthens single-node storage ownership, scoped version restore,
+and S3 multipart correctness. It remains compatible with the v1 on-disk format
+and stable API.
 
 ## In this release
 
-- **`console_api_url` / `console_cdn_url` (#11).** The console worked out its API
-  base from the address bar plus a fixed port. That's right when it's reached
-  directly and wrong the moment anything is put in front of it: served from
-  `https://store.example.com` it called `http://store.example.com:7373` — a port
-  a reverse proxy doesn't publish, over plain HTTP from an HTTPS page, which
-  browsers block as mixed content even when the port is open. Sign-in then never
-  completed, and because the blocked request breaks the padlock it read as a TLS
-  fault, sending you to inspect a certificate that was perfectly fine.
+- **Exclusive data-directory ownership (#17).** `barmed` acquires the data
+  directory lock before initializing or writing the master key and holds that
+  ownership for the engine lifetime. A second normal writer refuses the same
+  directory while the first owns it; clean close and reopen remain supported.
+- **Scoped version restore (#15).** A restore now accepts only an object ID from
+  the requested pot/key's own history. Legitimate same-key rollback remains
+  supported.
+- **Bounded multipart objects (#14).** `max_upload_bytes` now applies to the
+  aggregate original-byte size of a completed multipart object, not only to
+  each individual part. An over-limit completion is rejected without creating
+  a current pointer or history entry.
+- **Strict, standard multipart completion (#16).** Completion validates the XML
+  root and part list, requires increasing known part numbers and matching ETags,
+  preserves staged parts on rejection, and accepts the quoted ETags emitted by
+  standard AWS SDK clients.
+- **Backup history regression coverage.** Copy/reopen coverage retains both
+  pre-backup version IDs, verifies oldest-first history, and reads and compares
+  both historical payloads as well as the current key and bytes.
 
-  Nothing outside the server could fix it: `VITE_BARME_API` is a Vite
-  compile-time constant and the console is baked into the binary, so changing it
-  meant rebuilding the image; `cors_origins` covers only the CORS half; and
-  barmed knew its bind addresses but had no notion of a public URL. Now it does.
-  Set `console_api_url` and `console_cdn_url` in `barme.toml` (or
-  `BARME_CONSOLE_API_URL` / `BARME_CONSOLE_CDN_URL`) and they're injected into
-  `index.html` as it is served — at serve time, not build time, which is the
-  whole point: a deployment sets them without rebuilding an image. The console
-  prefers them over what it would otherwise derive.
+## Compatibility and scope
 
-  The values land inside a script tag, so they're escaped rather than trusted,
-  with a test that a value can't close the tag it sits in.
-
-## Compatibility
-
-Drop-in over 1.0.0. Leave the new settings unset and not a byte of the served
-page changes — the console behaves exactly as before, which is what you want on
-localhost. Same on-disk format, same stable API (see `docs/STABILITY.md`).
-
-## Upgrading behind a proxy
-
-If you publish the console through a reverse proxy, set the two URLs and route
-those paths to the native (7373) and CDN (7375) listeners:
-
-    console_api_url = "https://store.example.com/api"
-    console_cdn_url = "https://store.example.com/cdn"
+- No on-disk format bump and no intentional breaking change to the stable v1
+  API.
+- Existing 1.x data remains the compatibility baseline; take and verify a
+  backup before upgrading.
+- Barme remains a single-node store. This release does not add HA, replication,
+  object-content encryption, or a separate-volume recovery claim.
+- S3 validation used `@aws-sdk/client-s3@3.1090.0` against isolated loopback
+  storage. Standard-client coverage is bounded to the operations recorded in
+  the release evidence.
 
 ## Docker
 
-```
+After the final release gate approves promotion:
+
+```sh
 docker run -p 7373:7373 -p 7374:7374 -p 7375:7375 -p 9000:9000 \
   -e BARME_MASTER_KEY=$(openssl rand -hex 32) \
-  -v barme:/data elroykanye/barme:1.1.0
+  -v barme:/data elroykanye/barme:1.2.0
 ```
+
+Do not run two `barmed` processes against the same data directory. The second
+process will refuse startup while the first holds the directory lock.
 
 ## The road here
 
-- 0.4.x — durability (fsync, crash recovery) and concurrency/GC hardening
-- 0.5.x — security (encrypted secrets, no default login, presign, CORS)
-- 0.6.0 — S3 multipart upload
-- 0.7.0 — on-disk format version + API freeze
-- 0.8.0 — S3 bucket operations, Helm chart
-- 0.9.0 — operability (backup/restore, readiness, metrics, name fuzzing)
 - 1.0.0 — frozen format and API, trustworthy with data, operable
-- 1.1.0 — the console reachable from behind a reverse proxy
+- 1.1.0 — console URLs configurable behind a reverse proxy
+- 1.2.0 — stronger single-node ownership, scoped restore, and multipart safety
