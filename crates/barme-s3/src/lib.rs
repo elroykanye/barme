@@ -667,6 +667,44 @@ fn decode_continuation_token(token: &str) -> Result<String, S3Error> {
         .map_err(|_| S3Error::BadRequest("continuation-token is not a token we issued".into()))
 }
 
+/// Decode XML character references in one text node. CompleteMultipartUpload
+/// ETags are returned by S3 with quotes, and standard SDK serializers encode
+/// those quotes as `&quot;`; comparing the entity spelling with the staged digest
+/// would reject an otherwise valid completion.
+fn xml_unescape_text(text: &str) -> Result<String, S3Error> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let entity = &rest[amp + 1..];
+        let semi = entity
+            .find(';')
+            .ok_or_else(|| S3Error::BadRequest("unterminated XML entity".into()))?;
+        let name = &entity[..semi];
+        let decoded = match name {
+            "quot" => '"',
+            "apos" => '\'',
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            _ if name.starts_with("#x") => u32::from_str_radix(&name[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| S3Error::BadRequest("invalid XML entity".into()))?,
+            _ if name.starts_with('#') => name[1..]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| S3Error::BadRequest("invalid XML entity".into()))?,
+            _ => return Err(S3Error::BadRequest("unknown XML entity".into())),
+        };
+        out.push(decoded);
+        rest = &entity[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 /// Parse the fixed CompleteMultipartUpload schema and return part numbers in
 /// client order. This is deliberately small, but it is not a best-effort text
 /// search: malformed or incomplete XML must not turn into an empty order, since
@@ -752,11 +790,11 @@ fn parse_complete_parts(body: &[u8]) -> Result<Vec<CompletePart>, S3Error> {
                 let end = after_open
                     .find("</ETag>")
                     .ok_or_else(|| S3Error::BadRequest("unterminated ETag".into()))?;
-                let supplied = after_open[..end].trim();
+                let supplied = xml_unescape_text(after_open[..end].trim())?;
                 let supplied = supplied
                     .strip_prefix('"')
                     .and_then(|value| value.strip_suffix('"'))
-                    .unwrap_or(supplied);
+                    .unwrap_or(&supplied);
                 if supplied.is_empty() {
                     return Err(S3Error::BadRequest("empty ETag".into()));
                 }
@@ -970,11 +1008,11 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
-    fn complete_multipart_parser_accepts_standard_valid_body() {
+    fn complete_multipart_parser_decodes_aws_sdk_escaped_etags() {
         let body = br#"<?xml version="1.0" encoding="UTF-8"?>
             <CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-                <Part><ETag>"first"</ETag><PartNumber>1</PartNumber></Part>
-                <Part><PartNumber>2</PartNumber><ETag>"second"</ETag></Part>
+                <Part><ETag>&quot;first&quot;</ETag><PartNumber>1</PartNumber></Part>
+                <Part><PartNumber>2</PartNumber><ETag>&quot;second&quot;</ETag></Part>
             </CompleteMultipartUpload>"#;
 
         let parsed = parse_complete_parts(body);
@@ -1326,7 +1364,8 @@ mod tests {
              <Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part>\
              <Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part>\
              </CompleteMultipartUpload>",
-            etags[0], etags[1],
+            etags[0].replace('"', "&quot;"),
+            etags[1].replace('"', "&quot;"),
         );
         let res = app
             .clone()
@@ -1796,7 +1835,8 @@ mod tests {
         let part_etag = part.headers().get(header::ETAG).unwrap().to_str().unwrap();
         let complete = format!(
             "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>\
-             <ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
+             <ETag>{}</ETag></Part></CompleteMultipartUpload>",
+            part_etag.replace('"', "&quot;"),
         );
         let res = app
             .clone()
