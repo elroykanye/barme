@@ -1123,6 +1123,72 @@ mod tests {
         haystack[start..start + end].to_string()
     }
 
+    async fn initiate_test_multipart(app: &axum::Router, bucket: &str, key: &str) -> String {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/{bucket}/{key}?uploads"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let xml = res.into_body().collect().await.unwrap().to_bytes();
+        between(&String::from_utf8_lossy(&xml), "<UploadId>", "</UploadId>")
+    }
+
+    async fn put_test_part(
+        app: &axum::Router,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: Vec<u8>,
+    ) -> String {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/{bucket}/{key}?partNumber={part_number}&uploadId={upload_id}"
+                    ))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        res.headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn complete_test_multipart(
+        app: &axum::Router,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        body: impl Into<Body>,
+    ) -> Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/{bucket}/{key}?uploadId={upload_id}"))
+                    .body(body.into())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn put_then_get_round_trips() {
         let app = app(state());
@@ -1396,6 +1462,137 @@ mod tests {
         let mut expected = p1.clone();
         expected.extend_from_slice(&p2);
         assert_eq!(got.len(), expected.len());
+        assert_eq!(&got[..], &expected[..]);
+    }
+
+    #[tokio::test]
+    async fn multipart_complete_enforces_aggregate_upload_limit() {
+        let mut st = state();
+        st.max_upload_bytes = 300_000;
+        let app = app(st);
+        let upload_id = initiate_test_multipart(&app, "vids", "too-big.bin").await;
+        let etag1 = put_test_part(
+            &app,
+            "vids",
+            "too-big.bin",
+            &upload_id,
+            1,
+            vec![b'a'; 200_000],
+        )
+        .await;
+        let etag2 = put_test_part(
+            &app,
+            "vids",
+            "too-big.bin",
+            &upload_id,
+            2,
+            vec![b'b'; 200_000],
+        )
+        .await;
+        let body = format!(
+            "<CompleteMultipartUpload>\
+             <Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part>\
+             <Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part>\
+             </CompleteMultipartUpload>"
+        );
+
+        let res = complete_test_multipart(&app, "vids", "too-big.bin", &upload_id, body).await;
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            status(&app, "HEAD", "/vids/too-big.bin").await,
+            StatusCode::NOT_FOUND,
+            "aggregate-limit rejection committed an object pointer"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_multipart_completions_do_not_commit_or_consume_parts() {
+        let app = app(state());
+        let upload_id = initiate_test_multipart(&app, "vids", "strict.bin").await;
+        let etag1 = put_test_part(
+            &app,
+            "vids",
+            "strict.bin",
+            &upload_id,
+            1,
+            vec![b'a'; 200_000],
+        )
+        .await;
+        let etag2 = put_test_part(
+            &app,
+            "vids",
+            "strict.bin",
+            &upload_id,
+            2,
+            vec![b'b'; 90_000],
+        )
+        .await;
+
+        let invalid_bodies = [
+            String::new(),
+            "<DefinitelyNotComplete/>".to_string(),
+            format!(
+                "<CompleteMultipartUpload>\
+                 <Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part>\
+                 <Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part>\
+                 </CompleteMultipartUpload>"
+            ),
+            format!(
+                "<CompleteMultipartUpload>\
+                 <Part><PartNumber>3</PartNumber><ETag>{etag1}</ETag></Part>\
+                 </CompleteMultipartUpload>"
+            ),
+            "<CompleteMultipartUpload>\
+             <Part><PartNumber>1</PartNumber><ETag>&quot;wrong&quot;</ETag></Part>\
+             </CompleteMultipartUpload>"
+                .to_string(),
+        ];
+
+        for body in invalid_bodies {
+            let res = complete_test_multipart(&app, "vids", "strict.bin", &upload_id, body).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                status(&app, "HEAD", "/vids/strict.bin").await,
+                StatusCode::NOT_FOUND,
+                "invalid completion committed an object pointer"
+            );
+            assert_eq!(
+                status(
+                    &app,
+                    "GET",
+                    &format!("/vids/strict.bin?uploadId={upload_id}")
+                )
+                .await,
+                StatusCode::OK,
+                "invalid completion consumed the staged upload"
+            );
+        }
+
+        let valid = format!(
+            "<CompleteMultipartUpload>\
+             <Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part>\
+             <Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part>\
+             </CompleteMultipartUpload>",
+            etag1.replace('"', "&quot;"),
+            etag2.replace('"', "&quot;"),
+        );
+        let res = complete_test_multipart(&app, "vids", "strict.bin", &upload_id, valid).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/vids/strict.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let got = res.into_body().collect().await.unwrap().to_bytes();
+        let mut expected = vec![b'a'; 200_000];
+        expected.extend_from_slice(&vec![b'b'; 90_000]);
         assert_eq!(&got[..], &expected[..]);
     }
 
