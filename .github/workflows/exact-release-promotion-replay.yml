@@ -1,0 +1,146 @@
+name: exact release promotion replay
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/exact-release-promotion-replay.yml
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  VERIFIER_REVISION: ${{ github.event.pull_request.head.sha }}
+  CANDIDATE_SOURCE_SHA: 3100015d1a48d811fd3e885a251c08adadba9abb
+  RELEASE_VERSION: 1.2.0
+  TRUSTED_RUN_ID: "51777273538"
+  BUNDLE_ID: "17845552049"
+  BUNDLE_NAME: barme-1.2.0-3100015d1a48-retained
+  BUNDLE_DIGEST: sha256:b1bad46cf0310ab234df80af69c2abf9e45eb527441709c73fff2a36eae97a68
+  QUALIFICATION_ID: "17845344298"
+  QUALIFICATION_NAME: barme-1.2.0-3100015d1a48-qualification
+  QUALIFICATION_DIGEST: sha256:6254691820fae50e776afb4246fd107ae752c98d700d7143c2bad21201d97b1e
+
+jobs:
+  verifier-only-replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Bind verifier revision separately from candidate source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$VERIFIER_REVISION"
+          test "$VERIFIER_REVISION" != "$CANDIDATE_SOURCE_SHA"
+          echo "VERIFIER_REVISION=$VERIFIER_REVISION"
+          echo "CANDIDATE_SOURCE=$CANDIDATE_SOURCE_SHA"
+
+      - name: Exercise acceptance and rejection contracts
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest -v scripts/test_verify_release_promotion.py
+
+      - name: Verify immutable artifact metadata and trusted run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export BUNDLE_JSON=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BUNDLE_ID")
+          export QUALIFICATION_JSON=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$QUALIFICATION_ID")
+          python3 - <<'PY'
+          import json
+          import os
+
+          expected = (
+              (
+                  json.loads(os.environ["BUNDLE_JSON"]),
+                  os.environ["BUNDLE_ID"],
+                  os.environ["BUNDLE_NAME"],
+                  os.environ["BUNDLE_DIGEST"],
+              ),
+              (
+                  json.loads(os.environ["QUALIFICATION_JSON"]),
+                  os.environ["QUALIFICATION_ID"],
+                  os.environ["QUALIFICATION_NAME"],
+                  os.environ["QUALIFICATION_DIGEST"],
+              ),
+          )
+          for artifact, artifact_id, name, digest in expected:
+              assert str(artifact["id"]) == artifact_id
+              assert artifact["name"] == name
+              assert artifact["digest"] == digest
+              assert artifact["expired"] is False
+              assert str(artifact["workflow_run"]["id"]) == os.environ["TRUSTED_RUN_ID"]
+          print(
+              "IMMUTABLE_ARTIFACT_METADATA=PASS",
+              f"trusted_run={os.environ['TRUSTED_RUN_ID']}",
+              f"bundle={os.environ['BUNDLE_ID']}",
+              f"qualification={os.environ['QUALIFICATION_ID']}",
+          )
+          PY
+
+      - name: Download exact retained bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BUNDLE_NAME }}
+          path: bundle
+          repository: ${{ github.repository }}
+          run-id: ${{ env.TRUSTED_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Download exact retained qualification
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.QUALIFICATION_NAME }}
+          path: qualification
+          repository: ${{ github.repository }}
+          run-id: ${{ env.TRUSTED_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Verify retained evidence and emit non-publishing plan
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release_promotion.py \
+            --bundle bundle \
+            --qualification-dir qualification \
+            --expected-source "$CANDIDATE_SOURCE_SHA" \
+            --expected-version "$RELEASE_VERSION" \
+            --expected-bundle-id "$BUNDLE_ID" \
+            --expected-bundle-digest "$BUNDLE_DIGEST" \
+            --expected-qualification-id "$QUALIFICATION_ID" \
+            --expected-qualification-digest "$QUALIFICATION_DIGEST" \
+            --output promotion-plan.json
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("promotion-plan.json")
+          plan = json.loads(path.read_text())
+          assert plan["dry_run"] is True
+          assert plan["publish"] is False
+          plan["verifier_revision"] = os.environ["VERIFIER_REVISION"]
+          plan["trusted_qualification_run_id"] = int(os.environ["TRUSTED_RUN_ID"])
+          plan["replay_scope"] = "verifier_only_existing_retained_artifacts"
+          path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+          print(
+              "HOSTED_PROMOTION_REPLAY=PASS",
+              f"verifier_revision={plan['verifier_revision']}",
+              f"candidate_source={plan['source_sha']}",
+              f"trusted_run={plan['trusted_qualification_run_id']}",
+              "publish=false",
+          )
+          PY
+          sha256sum promotion-plan.json
+
+      - name: Retain verifier-only replay plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: barme-1.2.0-promotion-replay-${{ github.event.pull_request.head.sha }}
+          path: promotion-plan.json
+          if-no-files-found: error
+          retention-days: 7
