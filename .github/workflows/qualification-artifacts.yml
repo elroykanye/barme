@@ -64,10 +64,13 @@ jobs:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           mv /tmp/barme-image-linux-amd64.oci.tar dist/
-          sha256sum \
-            dist/barmed-linux-x86_64 \
-            dist/barme-image-linux-amd64.oci.tar \
-            > dist/SHA256SUMS
+          (
+            cd dist
+            sha256sum \
+              barmed-linux-x86_64 \
+              barme-image-linux-amd64.oci.tar \
+              > SHA256SUMS
+          )
           {
             echo "candidate_sha=$CANDIDATE_SHA"
             echo "workspace_version=$(sed -n 's/^version = \"\(.*\)\"/\1/p' Cargo.toml | head -n 1)"
